@@ -66,6 +66,7 @@ libavcodec/.*siren.* @lynne
 libavcodec/smpte_436m.* @programmerjake
 libavcodec/svq1.* @pross
 libavcodec/svq3.* @pross
+libavcodec/v4l2_request.* @Kwiboo @jernej @knaerzche
 libavcodec/.*vc2.* @lynne
 libavcodec/videotoolbox.* @ePirat
 libavcodec/vp3.* @pross
