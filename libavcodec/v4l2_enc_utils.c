@@ -25,8 +25,10 @@
 #include "libavutil/fifo.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/intreadwrite.h"
+#include "libavutil/mem.h"
 #include "libavutil/pixdesc.h"
 
+#include "defs.h"
 #include "v4l2_enc_utils.h"
 
 #define V4L2_ENC_MAX_PLANES 4
@@ -376,4 +378,67 @@ int ff_v4l2_enc_has_picture(enum AVCodecID codec_id, const uint8_t *data, int si
     if (codec_id != AV_CODEC_ID_H264 && codec_id != AV_CODEC_ID_HEVC)
         return 1;
     return v4l2_enc_for_each_nal(data, size, v4l2_enc_vcl_cb, &scan);
+}
+
+typedef struct V4L2EncParamSets {
+    enum AVCodecID codec_id;
+    uint8_t *buf;
+    int size;
+    unsigned seen;      /* bit per NAL unit type found */
+    int err;
+} V4L2EncParamSets;
+
+static int v4l2_enc_paramset_cb(void *opaque, const uint8_t *nal, int size)
+{
+    static const uint8_t startcode[4] = { 0, 0, 0, 1 };
+    V4L2EncParamSets *ps = opaque;
+    const int type = v4l2_enc_nal_type(ps->codec_id, nal);
+    const int keep = ps->codec_id == AV_CODEC_ID_HEVC ?
+                     type >= 32 && type <= 34 :             /* VPS, SPS, PPS */
+                     type == 7 || type == 8 || type == 13;  /* SPS, PPS, SPS extension */
+    uint8_t *buf;
+
+    if (v4l2_enc_is_vcl(ps->codec_id, type))
+        return 1;       /* the parameter sets come before the picture */
+    if (!keep)
+        return 0;
+    if (size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE - 4 - ps->size) {
+        ps->err = AVERROR(ERANGE);
+        return 1;
+    }
+    buf = av_realloc(ps->buf, ps->size + 4 + size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!buf) {
+        ps->err = AVERROR(ENOMEM);
+        return 1;
+    }
+    memcpy(buf + ps->size, startcode, 4);
+    memcpy(buf + ps->size + 4, nal, size);
+    ps->buf   = buf;
+    ps->size += 4 + size;
+    memset(ps->buf + ps->size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    ps->seen |= 1u << (type & 31);
+    return 0;
+}
+
+int ff_v4l2_enc_extract_paramsets(enum AVCodecID codec_id, const uint8_t *data, int size,
+                                  uint8_t **out, int *out_size)
+{
+    V4L2EncParamSets ps = { codec_id };
+    unsigned need;
+
+    if (codec_id == AV_CODEC_ID_HEVC)
+        need = 1u << (32 & 31) | 1u << (33 & 31) | 1u << (34 & 31);
+    else if (codec_id == AV_CODEC_ID_H264)
+        need = 1u << 7 | 1u << 8;
+    else
+        return AVERROR(ENOSYS);
+
+    v4l2_enc_for_each_nal(data, size, v4l2_enc_paramset_cb, &ps);
+    if (ps.err < 0 || (ps.seen & need) != need) {
+        av_free(ps.buf);
+        return ps.err < 0 ? ps.err : AVERROR_INVALIDDATA;
+    }
+    *out      = ps.buf;
+    *out_size = ps.size;
+    return 0;
 }

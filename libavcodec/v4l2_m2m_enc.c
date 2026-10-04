@@ -29,6 +29,8 @@
 #include "libavcodec/avcodec.h"
 #include "libavcodec/codec_desc.h"
 #include "libavutil/mem.h"
+#include "libavutil/imgutils.h"
+#include "libavutil/time.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/opt.h"
@@ -627,6 +629,135 @@ static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
     }
 }
 
+/*
+ * Back to the state after init: both queues off, every OUTPUT buffer free,
+ * every CAPTURE buffer queued. STREAMOFF hands all buffers back.
+ */
+static int v4l2_restart_streams(AVCodecContext *avctx, V4L2m2mContext *s)
+{
+    int i, ret, err = 0;
+
+    ret = ff_v4l2_context_set_status(&s->output, VIDIOC_STREAMOFF);
+    if (ret < 0)
+        err = ret;
+    ret = ff_v4l2_context_set_status(&s->capture, VIDIOC_STREAMOFF);
+    if (ret < 0)
+        err = ret;
+    if (err < 0) {
+        av_log(avctx, AV_LOG_ERROR, "VIDIOC_STREAMOFF failed: %s\n", av_err2str(err));
+        return err;
+    }
+
+    for (i = 0; i < s->output.num_buffers; i++)
+        s->output.buffers[i].status = V4L2BUF_AVAILABLE;
+    for (i = 0; i < s->capture.num_buffers; i++) {
+        ret = ff_v4l2_buffer_enqueue(&s->capture.buffers[i]);
+        if (ret < 0) {
+            av_log(avctx, AV_LOG_ERROR, "Cannot requeue capture buffer %d: %s\n",
+                   i, av_err2str(ret));
+            return ret;
+        }
+    }
+
+    s->output.done = s->capture.done = 0;
+    s->draining  = 0;
+    s->eos_event = 0;
+    av_freep(&s->enc_hdr);
+    s->enc_hdr_size = 0;
+
+    return 0;
+}
+
+/* How long the device may take to return the first packet. */
+#define V4L2_ENC_HEADER_WAIT_MS 5000
+
+/*
+ * Matroska and MP4 (AV_CODEC_FLAG_GLOBAL_HEADER) need the parameter sets
+ * before the first packet, but a stateful encoder emits them only in its
+ * stream. Code one black frame, take them from its packet, and restart the
+ * streams: the driver starts the real stream afresh at the next STREAMON,
+ * with the same controls, so the stream's own parameter sets match.
+ */
+static int v4l2_generate_extradata(AVCodecContext *avctx, V4L2m2mContext *s)
+{
+    AVFrame *frame = NULL;
+    AVPacket *pkt = NULL;
+    ptrdiff_t linesize[4];
+    int64_t deadline;
+    int i, ret, err;
+
+    if (avctx->codec_id != AV_CODEC_ID_H264 && avctx->codec_id != AV_CODEC_ID_HEVC) {
+        av_log(avctx, AV_LOG_WARNING, "No global header for %s: it stays in the stream\n",
+               avcodec_get_name(avctx->codec_id));
+        return 0;
+    }
+
+    frame = av_frame_alloc();
+    pkt   = av_packet_alloc();
+    if (!frame || !pkt) {
+        ret = AVERROR(ENOMEM);
+        goto end;
+    }
+    frame->format = avctx->pix_fmt;
+    frame->width  = avctx->width;
+    frame->height = avctx->height;
+    frame->pts    = 0;
+    ret = av_frame_get_buffer(frame, 0);
+    if (ret < 0)
+        goto end;
+    for (i = 0; i < 4; i++)
+        linesize[i] = frame->linesize[i];
+    ret = av_image_fill_black(frame->data, linesize, frame->format,
+                              AVCOL_RANGE_MPEG, frame->width, frame->height);
+    if (ret < 0)
+        goto end;
+
+    ret = ff_v4l2_context_enqueue_frame(&s->output, frame);
+    if (ret < 0)
+        goto end;
+    ret = v4l2_start_streaming(avctx, s);
+    if (ret < 0)
+        goto end;
+
+    deadline = av_gettime_relative() + V4L2_ENC_HEADER_WAIT_MS * 1000LL;
+    for (;;) {
+        int64_t left = deadline - av_gettime_relative();
+
+        if (left <= 0) {
+            av_log(avctx, AV_LOG_ERROR, "No packet from the device within %d ms\n",
+                   V4L2_ENC_HEADER_WAIT_MS);
+            ret = AVERROR(ETIMEDOUT);
+            break;
+        }
+        ret = ff_v4l2_context_dequeue_packet(&s->capture, pkt, (int)((left + 999) / 1000), 0);
+        if (ret == AVERROR(EAGAIN))
+            continue;
+        if (ret < 0)
+            break;
+
+        av_freep(&avctx->extradata);
+        avctx->extradata_size = 0;
+        ret = ff_v4l2_enc_extract_paramsets(avctx->codec_id, pkt->data, pkt->size,
+                                            &avctx->extradata, &avctx->extradata_size);
+        av_packet_unref(pkt);
+        if (ret != AVERROR_INVALIDDATA)
+            break;
+        /* a packet without them (cannot happen with an IDR first): try the next */
+    }
+    if (ret < 0)
+        av_log(avctx, AV_LOG_ERROR, "Could not get the parameter sets for the global header: %s\n",
+               av_err2str(ret));
+    else
+        av_log(avctx, AV_LOG_VERBOSE, "Global header: %d bytes of parameter sets\n",
+               avctx->extradata_size);
+
+end:
+    err = v4l2_restart_streams(avctx, s);
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    return ret < 0 ? ret : err;
+}
+
 static av_cold int v4l2_encode_init(AVCodecContext *avctx)
 {
     V4L2Context *capture, *output;
@@ -700,6 +831,12 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
         return ret;
     /* the B frames it holds back, and one being coded while we copy the next */
     s->enc_hold = avctx->max_b_frames + 1;
+
+    if (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) {
+        ret = v4l2_generate_extradata(avctx, s);
+        if (ret < 0)
+            return ret;
+    }
 
     return 0;
 }

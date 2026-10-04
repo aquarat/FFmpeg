@@ -540,8 +540,53 @@ static void test_has_picture(void)
     CHECK(ff_v4l2_enc_has_picture(AV_CODEC_ID_VP8, h264_hdr, sizeof(h264_hdr)), "vp8");
 }
 
+static void test_paramsets(void)
+{
+    /* AUD, SPS, PPS, SEI, IDR slice; 3- and 4-byte start codes, trailing zeros */
+    static const uint8_t h264[] = { 0, 0, 0, 1, 0x09, 0x10,
+                                    0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0x00,
+                                    0, 0, 1, 0x68, 0xee, 0x3c, 0x80,
+                                    0, 0, 1, 0x06, 0x05, 0x01, 0x80,
+                                    0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x21 };
+    static const uint8_t h264_want[] = { 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac,
+                                         0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80 };
+    /* VPS, SPS, PPS, prefix SEI, IDR_W_RADL; an SPS-like byte pattern in the slice */
+    static const uint8_t hevc[] = { 0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01,
+                                    0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01,
+                                    0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x72,
+                                    0, 0, 0, 1, 0x4e, 0x01, 0x05, 0xff,
+                                    0, 0, 0, 1, 0x26, 0x01, 0xaf, 0x00, 0x00, 0x03, 0x42 };
+    static const uint8_t hevc_want[] = { 0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01,
+                                         0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01,
+                                         0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x72 };
+    static const uint8_t no_pps[] = { 0, 0, 0, 1, 0x67, 0x64, 0, 0, 1, 0x65, 0x88 };
+    uint8_t *out = NULL;
+    int size = 0, ret, i, pad = 1;
+
+    ret = ff_v4l2_enc_extract_paramsets(AV_CODEC_ID_H264, h264, sizeof(h264), &out, &size);
+    CHECK(ret == 0 && size == sizeof(h264_want) && !memcmp(out, h264_want, size),
+          "h264 parameter sets: ret %d size %d", ret, size);
+    for (i = 0; ret == 0 && i < AV_INPUT_BUFFER_PADDING_SIZE; i++)
+        pad &= !out[size + i];
+    CHECK(pad, "h264 extradata padding");
+    av_freep(&out);
+
+    ret = ff_v4l2_enc_extract_paramsets(AV_CODEC_ID_HEVC, hevc, sizeof(hevc), &out, &size);
+    CHECK(ret == 0 && size == sizeof(hevc_want) && !memcmp(out, hevc_want, size),
+          "hevc parameter sets: ret %d size %d", ret, size);
+    av_freep(&out);
+
+    ret = ff_v4l2_enc_extract_paramsets(AV_CODEC_ID_H264, no_pps, sizeof(no_pps), &out, &size);
+    CHECK(ret == AVERROR_INVALIDDATA && !out, "h264 without a PPS: ret %d", ret);
+    /* the HEVC stream has no H.264 SPS/PPS: control */
+    ret = ff_v4l2_enc_extract_paramsets(AV_CODEC_ID_H264, hevc, sizeof(hevc), &out, &size);
+    CHECK(ret == AVERROR_INVALIDDATA, "hevc data as h264: ret %d", ret);
+    av_freep(&out);
+}
+
 int main(void)
 {
+    test_paramsets();
     test_copy();
     test_convert();
     test_dts();

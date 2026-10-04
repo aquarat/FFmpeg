@@ -117,4 +117,16 @@ static inline int64_t ff_v4l2_enc_ts_in_flight(const V4L2EncTimestamps *ts)
  */
 int ff_v4l2_enc_has_picture(enum AVCodecID codec_id, const uint8_t *data, int size);
 
+/**
+ * Collect the parameter sets (H.264: SPS, PPS; HEVC: VPS, SPS, PPS) that
+ * precede the first picture of an Annex B packet, as Annex B extradata.
+ *
+ * @param out      out: the parameter sets, padded with
+ *                 AV_INPUT_BUFFER_PADDING_SIZE zero bytes; av_free() it
+ * @param out_size out: their size
+ * @return 0 on success, AVERROR_INVALIDDATA if a required one is missing
+ */
+int ff_v4l2_enc_extract_paramsets(enum AVCodecID codec_id, const uint8_t *data, int size,
+                                  uint8_t **out, int *out_size);
+
 #endif /* AVCODEC_V4L2_ENC_UTILS_H */
