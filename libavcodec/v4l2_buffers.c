@@ -31,6 +31,7 @@
 #include "libavutil/attributes.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/refstruct.h"
+#include "encode.h"
 #include "v4l2_context.h"
 #include "v4l2_buffers.h"
 #include "v4l2_enc_utils.h"
@@ -457,27 +458,70 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
 
 int ff_v4l2_buffer_buf_to_avpkt(AVPacket *pkt, V4L2Buffer *avbuf)
 {
-    int ret;
+    V4L2m2mContext *s = buf_to_m2mctx(avbuf);
+    const int mplane = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type);
+    const unsigned offset = mplane ? avbuf->buf.m.planes[0].data_offset : 0;
+    const unsigned used = mplane ? avbuf->buf.m.planes[0].bytesused : avbuf->buf.bytesused;
+    enum AVPictureType pict_type = AV_PICTURE_TYPE_NONE;
+    int ret, err;
 
     av_packet_unref(pkt);
-    ret = v4l2_buf_to_bufref(avbuf, 0, &pkt->buf);
-    if (ret)
-        return ret;
 
-    pkt->size = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ? avbuf->buf.m.planes[0].bytesused : avbuf->buf.bytesused;
-    pkt->data = pkt->buf->data;
-
-    if (avbuf->buf.flags & V4L2_BUF_FLAG_KEYFRAME)
-        pkt->flags |= AV_PKT_FLAG_KEY;
-
-    if (avbuf->buf.flags & V4L2_BUF_FLAG_ERROR) {
-        av_log(logger(avbuf), AV_LOG_ERROR, "%s driver encode error\n", avbuf->context->name);
-        pkt->flags |= AV_PKT_FLAG_CORRUPT;
+    /*
+     * Copy the packet out and give the buffer straight back to the driver:
+     * a packet can stay with the caller (a muxer's interleaving queue) for a
+     * long time, and an encoder that reorders needs several CAPTURE buffers
+     * at once to code a group of frames.
+     */
+    if (used < offset || used - offset > avbuf->plane_info[0].length) {
+        av_log(logger(avbuf), AV_LOG_ERROR, "%s: bad payload %u at %u\n",
+               avbuf->context->name, used, offset);
+        ret = AVERROR(EINVAL);
+    } else {
+        ret = av_new_packet(pkt, used - offset);
+        if (!ret)
+            memcpy(pkt->data, (uint8_t *)avbuf->plane_info[0].mm_addr + offset, used - offset);
     }
 
-    pkt->dts = pkt->pts = v4l2_get_pts(avbuf);
+    if (ret >= 0) {
+        if (avbuf->buf.flags & V4L2_BUF_FLAG_KEYFRAME) {
+            pkt->flags |= AV_PKT_FLAG_KEY;
+            pict_type = AV_PICTURE_TYPE_I;
+        } else if (avbuf->buf.flags & V4L2_BUF_FLAG_BFRAME) {
+            pict_type = AV_PICTURE_TYPE_B;
+        } else if (avbuf->buf.flags & V4L2_BUF_FLAG_PFRAME) {
+            pict_type = AV_PICTURE_TYPE_P;
+        }
 
-    return 0;
+        if (avbuf->buf.flags & V4L2_BUF_FLAG_ERROR) {
+            av_log(logger(avbuf), AV_LOG_ERROR, "%s driver encode error\n", avbuf->context->name);
+            pkt->flags |= AV_PKT_FLAG_CORRUPT;
+        }
+
+        pkt->dts = pkt->pts = v4l2_get_pts(avbuf);
+
+        if (pict_type != AV_PICTURE_TYPE_NONE) {
+            int qp = s->enc_qp[pict_type == AV_PICTURE_TYPE_I ? 0 :
+                               pict_type == AV_PICTURE_TYPE_P ? 1 : 2];
+            ff_encode_add_stats_side_data(pkt, qp > 0 ? qp * FF_QP2LAMBDA : 0,
+                                          NULL, 0, pict_type);
+        }
+    }
+
+    if (avbuf->context->streamon) {
+        err = ff_v4l2_buffer_enqueue(avbuf);
+        if (err < 0) {
+            av_log(logger(avbuf), AV_LOG_ERROR, "%s: cannot requeue buffer %d: %s\n",
+                   avbuf->context->name, avbuf->buf.index, av_err2str(err));
+            if (ret >= 0)
+                ret = err;
+        }
+    }
+
+    if (ret < 0)
+        av_packet_unref(pkt);
+
+    return ret;
 }
 
 int ff_v4l2_buffer_avpkt_to_buf(const AVPacket *pkt, V4L2Buffer *out)

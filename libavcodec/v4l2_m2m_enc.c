@@ -27,6 +27,8 @@
 #include <search.h>
 #include "encode.h"
 #include "libavcodec/avcodec.h"
+#include "libavcodec/codec_desc.h"
+#include "libavutil/mem.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/opt.h"
@@ -147,19 +149,35 @@ static inline int v4l2_mpeg4_profile_from_ff(int p)
     return AVERROR(ENOENT);
 }
 
-static int v4l2_check_b_frame_support(V4L2m2mContext *s)
+/*
+ * Ask for -bf B frames and use what the driver kept (it clamps the control
+ * to what it can do). The device returns packets in decode order, each with
+ * its own frame's timestamp; the reorder delay that the DTS need is at most
+ * the number of B frames between references, whatever order the device
+ * codes a group of frames in (V4L2EncTimestamps).
+ */
+static int v4l2_setup_b_frames(V4L2m2mContext *s)
 {
-    if (s->avctx->max_b_frames)
-        av_log(s->avctx, AV_LOG_WARNING, "Encoder does not support b-frames yet\n");
+    AVCodecContext *avctx = s->avctx;
+    int want = FFMAX(avctx->max_b_frames, 0), got = 0;
 
-    v4l2_set_ext_ctrl(s, MPEG_CID(B_FRAMES), 0, "number of B-frames", 0);
-    v4l2_get_ext_ctrl(s, MPEG_CID(B_FRAMES), &s->avctx->max_b_frames, "number of B-frames", 0);
-    if (s->avctx->max_b_frames == 0)
-        return 0;
+    if (!(avctx->codec_descriptor->props & AV_CODEC_PROP_REORDER))
+        want = 0;
 
-    avpriv_report_missing_feature(s->avctx, "DTS/PTS calculation for V4L2 encoding");
+    v4l2_set_ext_ctrl(s, MPEG_CID(B_FRAMES), want, "number of B-frames", want > 0);
+    if (v4l2_get_ext_ctrl(s, MPEG_CID(B_FRAMES), &got, "number of B-frames", want > 0) < 0)
+        got = 0;
+    got = FFMAX(got, 0);
 
-    return AVERROR_PATCHWELCOME;
+    if (got != want)
+        av_log(avctx, want ? AV_LOG_WARNING : AV_LOG_VERBOSE,
+               "The device codes %d B-frame(s) between references (%d asked for)\n",
+               got, want);
+
+    avctx->max_b_frames = got;
+    avctx->has_b_frames = got;
+
+    return 0;
 }
 
 static inline void v4l2_subscribe_eos_event(V4L2m2mContext *s)
@@ -293,6 +311,9 @@ static int v4l2_set_constant_qp(V4L2m2mContext *s, int qp)
         v4l2_set_ext_ctrl(s, c->b_cid, qp_b, "B-frame QP", avctx->max_b_frames > 0);
 
     av_log(avctx, AV_LOG_VERBOSE, "Constant QP: I %d, P %d, B %d\n", qp_i, qp_p, qp_b);
+    s->enc_qp[0] = qp_i;
+    s->enc_qp[1] = qp_p;
+    s->enc_qp[2] = qp_b;
 
     return 0;
 }
@@ -308,7 +329,7 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
      */
     v4l2_subscribe_eos_event(s);
 
-    ret = v4l2_check_b_frame_support(s);
+    ret = v4l2_setup_b_frames(s);
     if (ret)
         return ret;
 
@@ -417,51 +438,193 @@ static int v4l2_send_frame(AVCodecContext *avctx, const AVFrame *frame)
     return ff_v4l2_context_enqueue_frame(output, frame);
 }
 
-static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+static int v4l2_start_streaming(AVCodecContext *avctx, V4L2m2mContext *s)
 {
-    V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
-    V4L2Context *const capture = &s->capture;
-    V4L2Context *const output = &s->output;
-    AVFrame *frame = s->frame;
     int ret;
 
-    if (s->draining)
-        goto dequeue;
-
-    if (!frame->buf[0]) {
-        ret = ff_encode_get_frame(avctx, frame);
-        if (ret < 0 && ret != AVERROR_EOF)
-            return ret;
-
-        if (ret == AVERROR_EOF)
-            frame = NULL;
-    }
-
-    ret = v4l2_send_frame(avctx, frame);
-    if (ret != AVERROR(EAGAIN))
-        av_frame_unref(frame);
-
-    if (ret < 0 && ret != AVERROR(EAGAIN))
-        return ret;
-
-    if (!output->streamon) {
-        ret = ff_v4l2_context_set_status(output, VIDIOC_STREAMON);
+    if (!s->output.streamon) {
+        ret = ff_v4l2_context_set_status(&s->output, VIDIOC_STREAMON);
         if (ret) {
             av_log(avctx, AV_LOG_ERROR, "VIDIOC_STREAMON failed on output context\n");
             return ret;
         }
     }
 
-    if (!capture->streamon) {
-        ret = ff_v4l2_context_set_status(capture, VIDIOC_STREAMON);
+    if (!s->capture.streamon) {
+        ret = ff_v4l2_context_set_status(&s->capture, VIDIOC_STREAMON);
         if (ret) {
             av_log(avctx, AV_LOG_ERROR, "VIDIOC_STREAMON failed on capture context\n");
             return ret;
         }
     }
 
-dequeue:
-    return ff_v4l2_context_dequeue_packet(capture, avpkt);
+    return 0;
+}
+
+/*
+ * Queue the next frame, if there is one and the device has room for it; a
+ * frame it has no room for stays in s->frame. At the end of the input,
+ * start draining.
+ */
+static int v4l2_queue_input(AVCodecContext *avctx, V4L2m2mContext *s)
+{
+    AVFrame *frame = s->frame;
+    int64_t pts;
+    int ret;
+
+    if (!frame->buf[0]) {
+        ret = ff_encode_get_frame(avctx, frame);
+        if (ret == AVERROR_EOF) {
+            ret = v4l2_send_frame(avctx, NULL);
+            return ret < 0 ? ret : 0;
+        }
+        if (ret == AVERROR(EAGAIN))
+            return 0;
+        if (ret < 0)
+            return ret;
+    }
+
+    pts = frame->pts;
+    ret = v4l2_send_frame(avctx, frame);
+    if (ret == AVERROR(EAGAIN))
+        return 0;
+    av_frame_unref(frame);
+    if (ret < 0)
+        return ret;
+
+    ret = ff_v4l2_enc_ts_push(&s->ts, pts);
+    if (ret < 0)
+        return ret;
+
+    return v4l2_start_streaming(avctx, s);
+}
+
+/*
+ * A packet from the device: put any header-only packet that came before
+ * it in front of it, and give it its DTS. AVERROR(EAGAIN): it was a
+ * header-only packet (drivers in V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE),
+ * kept for the next one, which is the frame's.
+ */
+static int v4l2_finish_packet(AVCodecContext *avctx, V4L2m2mContext *s, AVPacket *pkt)
+{
+    int64_t dts;
+    int ret;
+
+    if (!pkt->size) {
+        av_log(avctx, AV_LOG_ERROR, "The device returned an empty packet (a frame it could not code)\n");
+        return AVERROR(EIO);
+    }
+
+    if (!ff_v4l2_enc_has_picture(avctx->codec_id, pkt->data, pkt->size)) {
+        uint8_t *hdr;
+
+        if (pkt->size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE - s->enc_hdr_size)
+            return AVERROR(ERANGE);
+        hdr = av_realloc(s->enc_hdr, s->enc_hdr_size + pkt->size);
+        if (!hdr)
+            return AVERROR(ENOMEM);
+        memcpy(hdr + s->enc_hdr_size, pkt->data, pkt->size);
+        s->enc_hdr       = hdr;
+        s->enc_hdr_size += pkt->size;
+        av_packet_unref(pkt);
+        return AVERROR(EAGAIN);
+    }
+
+    if (s->enc_hdr_size) {
+        const int size = pkt->size;
+
+        ret = av_grow_packet(pkt, s->enc_hdr_size);
+        if (ret < 0)
+            return ret;
+        memmove(pkt->data + s->enc_hdr_size, pkt->data, size);
+        memcpy(pkt->data, s->enc_hdr, s->enc_hdr_size);
+        s->enc_hdr_size = 0;
+    }
+
+    ret = ff_v4l2_enc_ts_next_dts(&s->ts, &dts);
+    if (ret < 0) {
+        av_log(avctx, AV_LOG_WARNING, "The device returned more packets than it was given frames\n");
+        dts = pkt->pts;
+    }
+
+    if (avctx->max_b_frames <= 0) {
+        pkt->dts = pkt->pts;
+    } else {
+        pkt->dts = dts;
+        if (pkt->pts != AV_NOPTS_VALUE && dts != AV_NOPTS_VALUE && dts > pkt->pts)
+            av_log(avctx, AV_LOG_WARNING, "DTS %"PRId64" > PTS %"PRId64": the device "
+                   "reorders by more than %d frame(s)\n", dts, pkt->pts, avctx->max_b_frames);
+    }
+
+    return 0;
+}
+
+/* How long to wait for the last packets once the device sent its EOS event. */
+#define V4L2_ENC_EOS_WAIT_MS 2000
+/* Wake-ups without a packet in a row that mean the device has stopped. */
+#define V4L2_ENC_MAX_IDLE    100
+
+static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+{
+    V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+    V4L2Context *const capture = &s->capture;
+    int ret, idle = 0;
+
+    for (;;) {
+        int pending = 0, eos = s->eos_event, timeout;
+
+        if (!s->draining) {
+            ret = v4l2_queue_input(avctx, s);
+            if (ret < 0)
+                return ret;
+            pending = !!s->frame->buf[0];
+        }
+
+        if (s->draining) {
+            if (!capture->streamon)
+                return AVERROR_EOF;
+            /* once the EOS event is in, the last buffer is due at once */
+            timeout = eos ? V4L2_ENC_EOS_WAIT_MS : -1;
+        } else if (pending || ff_v4l2_enc_ts_in_flight(&s->ts) > s->enc_hold) {
+            /*
+             * The device has more frames than it may keep back (the B frames
+             * it holds until their reference arrives, and one being coded):
+             * a packet will come. Or the frame waits for room on the OUTPUT
+             * queue, which a packet or a returned OUTPUT buffer gives.
+             */
+            timeout = -1;
+        } else {
+            /* it may be keeping every frame it has until it gets more */
+            timeout = 0;
+        }
+
+        ret = ff_v4l2_context_dequeue_packet(capture, avpkt, timeout, pending);
+        if (ret == AVERROR(EAGAIN)) {
+            if (!timeout)
+                return AVERROR(EAGAIN);
+            if (pending)
+                continue;
+            if (s->draining && eos) {
+                av_log(avctx, AV_LOG_WARNING, "No last packet from the device after its EOS event\n");
+                capture->done = 1;
+                return AVERROR_EOF;
+            }
+            if (++idle > V4L2_ENC_MAX_IDLE) {
+                av_log(avctx, AV_LOG_ERROR, "The device stopped returning packets\n");
+                return AVERROR(EIO);
+            }
+            continue;
+        }
+        if (ret < 0)
+            return ret;
+
+        ret = v4l2_finish_packet(avctx, s, avpkt);
+        if (ret == AVERROR(EAGAIN))
+            continue;
+        if (ret < 0)
+            av_packet_unref(avpkt);
+        return ret;
+    }
 }
 
 static av_cold int v4l2_encode_init(AVCodecContext *avctx)
@@ -471,6 +634,7 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
     V4L2m2mPriv *priv = avctx->priv_data;
     enum AVPixelFormat pix_fmt_output;
     uint32_t v4l2_fmt_output;
+    int64_t step = 1;
     int ret;
 
     ret = ff_v4l2_m2m_create_context(priv, &s);
@@ -523,7 +687,21 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
     if (ret < 0)
         return ret;
 
-    return v4l2_prepare_encoder(s);
+    s->enc_qp[0] = s->enc_qp[1] = s->enc_qp[2] = -1;
+    ret = v4l2_prepare_encoder(s);
+    if (ret < 0)
+        return ret;
+
+    /* the first max_b_frames DTS step back from the first PTS by this */
+    if (avctx->framerate.num > 0 && avctx->framerate.den > 0)
+        step = av_rescale_q(1, av_inv_q(avctx->framerate), avctx->time_base);
+    ret = ff_v4l2_enc_ts_init(&s->ts, avctx->max_b_frames, FFMAX(step, 1));
+    if (ret < 0)
+        return ret;
+    /* the B frames it holds back, and one being coded while we copy the next */
+    s->enc_hold = avctx->max_b_frames + 1;
+
+    return 0;
 }
 
 static av_cold int v4l2_encode_close(AVCodecContext *avctx)

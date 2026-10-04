@@ -31,6 +31,7 @@
 
 #include "libavcodec/avcodec.h"
 #include "v4l2_context.h"
+#include "v4l2_enc_utils.h"
 
 #define container_of(ptr, type, member) ({ \
         const __typeof__(((type *)0)->member ) *__mptr = (ptr); \
@@ -63,6 +64,18 @@ typedef struct V4L2m2mContext {
 
     /* Reference to a frame. Only used during encoding */
     AVFrame *frame;
+
+    /* encoding: the device queued V4L2_EVENT_EOS */
+    int eos_event;
+    /* encoding: decode timestamps and the frames in flight */
+    V4L2EncTimestamps ts;
+    /* encoding: frames the device may keep without returning a packet */
+    int enc_hold;
+    /* encoding: the constant QP of I, P and B frames (-1: rate control) */
+    int enc_qp[3];
+    /* encoding: header-only packet data, put in front of the next packet */
+    uint8_t *enc_hdr;
+    int enc_hdr_size;
 
     /* Reference to self; only valid while codec is active. */
     struct V4L2m2mContext *self_ref;

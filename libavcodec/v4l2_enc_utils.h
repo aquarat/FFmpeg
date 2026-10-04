@@ -27,6 +27,10 @@
 #include "libavutil/frame.h"
 #include "libavutil/pixfmt.h"
 
+#include "codec_id.h"
+
+struct AVFifo;
+
 /**
  * @return 1 if ff_v4l2_enc_copy_frame() can copy a frame of format src into
  *         a buffer of format dst (the same format, or planar 4:2:0 into
@@ -72,5 +76,45 @@ int ff_v4l2_enc_copy_frame(const AVFrame *src, enum AVPixelFormat dst_fmt,
                            uint8_t *const dst[], const size_t dst_len[],
                            const int bytesperline[], int nb_mem_planes,
                            int fmt_width, int fmt_height, size_t bytesused[]);
+
+/**
+ * Decode timestamps for an encoder that reorders (B frames).
+ *
+ * The device takes frames in presentation order and returns packets in
+ * decode order, each carrying its own frame's PTS. Packet n gets the PTS of
+ * the n - delay'th frame as its DTS, where delay bounds how far a frame
+ * moves forward in decode order (the number of B frames between
+ * references); the first delay packets get the first PTS minus whole frame
+ * durations. The DTS then rise strictly (as the input PTS do) and never
+ * exceed the packet's PTS.
+ */
+typedef struct V4L2EncTimestamps {
+    struct AVFifo *pts;    ///< PTS of the frames not yet used for a DTS
+    int delay;             ///< reorder delay, in frames
+    int64_t step;          ///< one frame duration, for the first delay DTS
+    int64_t nb_in;         ///< frames sent to the device
+    int64_t nb_out;        ///< packets received from it
+} V4L2EncTimestamps;
+
+/** (Re)initialize; ts must be zeroed before the first call. */
+int  ff_v4l2_enc_ts_init(V4L2EncTimestamps *ts, int delay, int64_t step);
+void ff_v4l2_enc_ts_uninit(V4L2EncTimestamps *ts);
+/** A frame with this PTS went to the device. */
+int  ff_v4l2_enc_ts_push(V4L2EncTimestamps *ts, int64_t pts);
+/** A packet came back: its DTS. */
+int  ff_v4l2_enc_ts_next_dts(V4L2EncTimestamps *ts, int64_t *dts);
+
+/** Frames sent to the device whose packets have not come back yet. */
+static inline int64_t ff_v4l2_enc_ts_in_flight(const V4L2EncTimestamps *ts)
+{
+    return ts->nb_in - ts->nb_out;
+}
+
+/**
+ * @return 1 if an H.264/HEVC Annex B buffer holds a coded picture (a VCL NAL
+ *         unit), 0 if it holds only headers (parameter sets, SEI); 1 for
+ *         other codecs
+ */
+int ff_v4l2_enc_has_picture(enum AVCodecID codec_id, const uint8_t *data, int size);
 
 #endif /* AVCODEC_V4L2_ENC_UTILS_H */

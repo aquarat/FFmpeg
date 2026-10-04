@@ -22,6 +22,7 @@
 
 #include "libavutil/common.h"
 #include "libavutil/error.h"
+#include "libavutil/fifo.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/pixdesc.h"
@@ -247,4 +248,132 @@ int ff_v4l2_enc_copy_frame(const AVFrame *src, enum AVPixelFormat dst_fmt,
     }
 
     return 0;
+}
+
+/*
+ * Timestamps of a device that reorders: frames go in in presentation
+ * order, packets come out in decode order, each with its own frame's PTS.
+ */
+int ff_v4l2_enc_ts_init(V4L2EncTimestamps *ts, int delay, int64_t step)
+{
+    ff_v4l2_enc_ts_uninit(ts);
+    ts->pts = av_fifo_alloc2(16, sizeof(int64_t), AV_FIFO_FLAG_AUTO_GROW);
+    if (!ts->pts)
+        return AVERROR(ENOMEM);
+    ts->delay = FFMAX(delay, 0);
+    ts->step  = FFMAX(step, 1);
+    return 0;
+}
+
+void ff_v4l2_enc_ts_uninit(V4L2EncTimestamps *ts)
+{
+    av_fifo_freep2(&ts->pts);
+    ts->nb_in = ts->nb_out = 0;
+}
+
+int ff_v4l2_enc_ts_push(V4L2EncTimestamps *ts, int64_t pts)
+{
+    int ret = av_fifo_write(ts->pts, &pts, 1);
+
+    if (ret < 0)
+        return ret;
+    ts->nb_in++;
+    return 0;
+}
+
+int ff_v4l2_enc_ts_next_dts(V4L2EncTimestamps *ts, int64_t *dts)
+{
+    int64_t pts;
+    int ret;
+
+    /*
+     * Packet n gets the PTS of frame n - delay. With at most `delay` frames
+     * between a frame's position in presentation order and its position in
+     * decode order, that is never later than the packet's own PTS, and it
+     * rises with n. The first `delay` packets have no such frame: they get
+     * the first PTS minus whole frame durations.
+     */
+    if (ts->nb_out < ts->delay) {
+        ret = av_fifo_peek(ts->pts, &pts, 1, 0);
+        if (ret < 0)
+            return ret;
+        *dts = pts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :
+               pts - (ts->delay - ts->nb_out) * ts->step;
+    } else {
+        ret = av_fifo_read(ts->pts, &pts, 1);
+        if (ret < 0)
+            return ret;
+        *dts = pts;
+    }
+    ts->nb_out++;
+    return 0;
+}
+
+/* The next Annex B start code (00 00 01) at or after p, or end. */
+static const uint8_t *v4l2_enc_find_startcode(const uint8_t *p, const uint8_t *end)
+{
+    for (; end - p >= 3; p++)
+        if (!p[0] && !p[1] && p[2] == 1)
+            return p;
+    return end;
+}
+
+/*
+ * Call cb for every NAL unit of an Annex B buffer; nal points at the NAL
+ * header, size excludes the start code and any trailing zero bytes. Stops
+ * when cb returns non-zero and returns that value.
+ */
+static int v4l2_enc_for_each_nal(const uint8_t *data, int size,
+                                 int (*cb)(void *opaque, const uint8_t *nal, int size),
+                                 void *opaque)
+{
+    const uint8_t *end = data + size;
+    const uint8_t *sc = v4l2_enc_find_startcode(data, end);
+
+    while (sc < end) {
+        const uint8_t *nal  = sc + 3;
+        const uint8_t *next = v4l2_enc_find_startcode(nal, end);
+        const uint8_t *nend = next;
+        int ret;
+
+        while (nend > nal && !nend[-1])
+            nend--;
+        if (nend > nal) {
+            ret = cb(opaque, nal, nend - nal);
+            if (ret)
+                return ret;
+        }
+        sc = next;
+    }
+    return 0;
+}
+
+static int v4l2_enc_nal_type(enum AVCodecID codec_id, const uint8_t *nal)
+{
+    return codec_id == AV_CODEC_ID_HEVC ? (nal[0] >> 1) & 0x3f : nal[0] & 0x1f;
+}
+
+static int v4l2_enc_is_vcl(enum AVCodecID codec_id, int type)
+{
+    return codec_id == AV_CODEC_ID_HEVC ? type < 32 : type >= 1 && type <= 5;
+}
+
+typedef struct V4L2EncNalScan {
+    enum AVCodecID codec_id;
+} V4L2EncNalScan;
+
+static int v4l2_enc_vcl_cb(void *opaque, const uint8_t *nal, int size)
+{
+    const V4L2EncNalScan *scan = opaque;
+
+    return v4l2_enc_is_vcl(scan->codec_id, v4l2_enc_nal_type(scan->codec_id, nal));
+}
+
+int ff_v4l2_enc_has_picture(enum AVCodecID codec_id, const uint8_t *data, int size)
+{
+    V4L2EncNalScan scan = { codec_id };
+
+    if (codec_id != AV_CODEC_ID_H264 && codec_id != AV_CODEC_ID_HEVC)
+        return 1;
+    return v4l2_enc_for_each_nal(data, size, v4l2_enc_vcl_cb, &scan);
 }

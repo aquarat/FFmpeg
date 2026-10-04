@@ -261,6 +261,8 @@ static void v4l2_m2m_destroy_context(AVRefStructOpaque unused, void *context)
     if (s->fd >= 0)
         close(s->fd);
     av_frame_free(&s->frame);
+    ff_v4l2_enc_ts_uninit(&s->ts);
+    av_freep(&s->enc_hdr);
     av_packet_unref(&s->buf_pkt);
 }
 

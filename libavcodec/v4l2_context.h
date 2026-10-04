@@ -146,9 +146,12 @@ int ff_v4l2_context_set_status(V4L2Context* ctx, uint32_t cmd);
  * The pkt must be non NULL.
  * @param[in] ctx The V4L2Context to dequeue from.
  * @param[inout] pkt The AVPacket to dequeue to.
+ * @param[in] timeout How long to wait for a packet, in ms (-1: no limit, 0: do not wait).
+ * @param[in] wake_for_input Also stop waiting when the output queue can take more input.
  * @return 0 in case of success, AVERROR(EAGAIN) if no buffer was ready, another negative error in case of error.
  */
-int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt);
+int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt,
+                                   int timeout, int wake_for_input);
 
 /**
  * Dequeues a buffer from a V4L2Context to an AVFrame.
