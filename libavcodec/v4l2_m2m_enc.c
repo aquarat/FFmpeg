@@ -34,6 +34,7 @@
 #include "v4l2_context.h"
 #include "v4l2_m2m.h"
 #include "v4l2_fmt.h"
+#include "v4l2_enc_utils.h"
 
 #define MPEG_CID(x) V4L2_CID_MPEG_VIDEO_##x
 #define MPEG_VIDEO(x) V4L2_MPEG_VIDEO_##x
@@ -405,7 +406,7 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
 
     /* output context */
     output->av_codec_id = AV_CODEC_ID_RAWVIDEO;
-    output->av_pix_fmt = avctx->pix_fmt;
+    output->av_pix_fmt = ff_v4l2_enc_request_fmt(avctx->pix_fmt);
 
     /* capture context */
     capture->av_codec_id = avctx->codec_id;
@@ -424,11 +425,19 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
         v4l2_fmt_output = output->format.fmt.pix.pixelformat;
 
     pix_fmt_output = ff_v4l2_format_v4l2_to_avfmt(v4l2_fmt_output, AV_CODEC_ID_RAWVIDEO);
-    if (pix_fmt_output != avctx->pix_fmt) {
-        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(pix_fmt_output);
-        av_log(avctx, AV_LOG_ERROR, "Encoder requires %s pixel format.\n", desc->name);
+    if (!ff_v4l2_enc_can_convert(avctx->pix_fmt, pix_fmt_output)) {
+        const char *name = av_get_pix_fmt_name(pix_fmt_output);
+        av_log(avctx, AV_LOG_ERROR, "Encoder requires %s pixel format (%s given); "
+               "convert with -pix_fmt %s or a format filter.\n",
+               name ? name : av_fourcc2str(v4l2_fmt_output),
+               av_get_pix_fmt_name(avctx->pix_fmt), name ? name : "...");
         return AVERROR(EINVAL);
     }
+    if (pix_fmt_output != avctx->pix_fmt)
+        av_log(avctx, AV_LOG_VERBOSE, "Converting %s frames to %s while copying them\n",
+               av_get_pix_fmt_name(avctx->pix_fmt), av_get_pix_fmt_name(pix_fmt_output));
+    /* the buffers' format; the frames stay avctx->pix_fmt */
+    output->av_pix_fmt = pix_fmt_output;
 
     ret = v4l2_set_output_crop(s);
     if (ret < 0)

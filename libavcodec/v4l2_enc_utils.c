@@ -23,6 +23,7 @@
 #include "libavutil/common.h"
 #include "libavutil/error.h"
 #include "libavutil/imgutils.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/pixdesc.h"
 
 #include "v4l2_enc_utils.h"
@@ -139,6 +140,69 @@ static void v4l2_enc_pad_plane(const V4L2EncPlane *pl, int vis_bytes, int vis_ro
                pl->data + (size_t)(vis_rows - 1) * pl->stride, pl->bytes);
 }
 
+int ff_v4l2_enc_can_convert(enum AVPixelFormat src, enum AVPixelFormat dst)
+{
+    if (src == dst)
+        return 1;
+    switch (src) {
+    case AV_PIX_FMT_YUV420P:
+        return dst == AV_PIX_FMT_NV12 || dst == AV_PIX_FMT_NV21;
+    case AV_PIX_FMT_YUV420P10LE:
+        return dst == AV_PIX_FMT_P010LE;
+    default:
+        return 0;
+    }
+}
+
+enum AVPixelFormat ff_v4l2_enc_request_fmt(enum AVPixelFormat src)
+{
+    /* 10-bit 4:2:0 has no V4L2 format of its own; P010 holds it as is */
+    return src == AV_PIX_FMT_YUV420P10LE ? AV_PIX_FMT_P010LE : src;
+}
+
+/* Planar 4:2:0 into the semi-planar layout: the same luma, interleaved chroma. */
+static void v4l2_enc_convert(const AVFrame *src, enum AVPixelFormat dst_fmt,
+                             const V4L2EncPlane pl[], int w, int h)
+{
+    const int cw = AV_CEIL_RSHIFT(w, 1), ch = AV_CEIL_RSHIFT(h, 1);
+    const int swap = dst_fmt == AV_PIX_FMT_NV21;
+    int x, y;
+
+    if (dst_fmt == AV_PIX_FMT_P010LE) {
+        /* P010: the 10 bits sit at the top of each 16-bit sample */
+        for (y = 0; y < h; y++) {
+            const uint8_t *s = src->data[0] + (ptrdiff_t)y * src->linesize[0];
+            uint8_t *d = pl[0].data + (size_t)y * pl[0].stride;
+
+            for (x = 0; x < w; x++)
+                AV_WL16(d + 2 * x, AV_RL16(s + 2 * x) << 6);
+        }
+        for (y = 0; y < ch; y++) {
+            const uint8_t *u = src->data[1] + (ptrdiff_t)y * src->linesize[1];
+            const uint8_t *v = src->data[2] + (ptrdiff_t)y * src->linesize[2];
+            uint8_t *d = pl[1].data + (size_t)y * pl[1].stride;
+
+            for (x = 0; x < cw; x++) {
+                AV_WL16(d + 4 * x,     AV_RL16(u + 2 * x) << 6);
+                AV_WL16(d + 4 * x + 2, AV_RL16(v + 2 * x) << 6);
+            }
+        }
+        return;
+    }
+
+    av_image_copy_plane(pl[0].data, pl[0].stride, src->data[0], src->linesize[0], w, h);
+    for (y = 0; y < ch; y++) {
+        const uint8_t *u = src->data[swap ? 2 : 1] + (ptrdiff_t)y * src->linesize[swap ? 2 : 1];
+        const uint8_t *v = src->data[swap ? 1 : 2] + (ptrdiff_t)y * src->linesize[swap ? 1 : 2];
+        uint8_t *d = pl[1].data + (size_t)y * pl[1].stride;
+
+        for (x = 0; x < cw; x++) {
+            d[2 * x]     = u[x];
+            d[2 * x + 1] = v[x];
+        }
+    }
+}
+
 int ff_v4l2_enc_copy_frame(const AVFrame *src, enum AVPixelFormat dst_fmt,
                            uint8_t *const dst[], const size_t dst_len[],
                            const int bytesperline[], int nb_mem_planes,
@@ -148,9 +212,10 @@ int ff_v4l2_enc_copy_frame(const AVFrame *src, enum AVPixelFormat dst_fmt,
     V4L2EncPlane pl[V4L2_ENC_MAX_PLANES];
     const int w = FFMIN(src->width,  fmt_width);
     const int h = FFMIN(src->height, fmt_height);
+    const int convert = src->format != dst_fmt;
     int p, nb_planes;
 
-    if (src->format != dst_fmt || w <= 0 || h <= 0)
+    if (!ff_v4l2_enc_can_convert(src->format, dst_fmt) || w <= 0 || h <= 0)
         return AVERROR(EINVAL);
 
     nb_planes = v4l2_enc_layout(dst_fmt, dst, dst_len, bytesperline,
@@ -159,15 +224,25 @@ int ff_v4l2_enc_copy_frame(const AVFrame *src, enum AVPixelFormat dst_fmt,
     if (nb_planes < 0)
         return nb_planes;
 
+    if (convert) {
+        if (!src->data[0] || !src->data[1] || !src->data[2])
+            return AVERROR(EINVAL);
+        v4l2_enc_convert(src, dst_fmt, pl, w, h);
+    }
+
     for (p = 0; p < nb_planes; p++) {
         const int rows  = is_chroma_plane(p) ? AV_CEIL_RSHIFT(h, desc->log2_chroma_h) : h;
         const int bytes = av_image_get_linesize(dst_fmt, w, p);
 
-        if (!src->data[p] || bytes < 0)
+        if (bytes < 0)
             return AVERROR(EINVAL);
 
-        av_image_copy_plane(pl[p].data, pl[p].stride,
-                            src->data[p], src->linesize[p], bytes, rows);
+        if (!convert) {
+            if (!src->data[p])
+                return AVERROR(EINVAL);
+            av_image_copy_plane(pl[p].data, pl[p].stride,
+                                src->data[p], src->linesize[p], bytes, rows);
+        }
         v4l2_enc_pad_plane(&pl[p], bytes, rows);
     }
 

@@ -28,8 +28,22 @@
 #include "libavutil/pixfmt.h"
 
 /**
+ * @return 1 if ff_v4l2_enc_copy_frame() can copy a frame of format src into
+ *         a buffer of format dst (the same format, or planar 4:2:0 into
+ *         NV12/NV21/P010), 0 otherwise
+ */
+int ff_v4l2_enc_can_convert(enum AVPixelFormat src, enum AVPixelFormat dst);
+
+/**
+ * @return the OUTPUT format to ask the driver for when the frames are src:
+ *         src itself if V4L2 has a format for it, else one it converts to
+ */
+enum AVPixelFormat ff_v4l2_enc_request_fmt(enum AVPixelFormat src);
+
+/**
  * Copy a software frame into the memory of a V4L2 OUTPUT buffer, laid out
- * as the driver's format describes it.
+ * as the driver's format describes it, converting planar 4:2:0 frames to
+ * the semi-planar layout when the buffer is NV12, NV21 or P010.
  *
  * With one memory plane (single-planar NV12, P010, YUV420, ...) the planes
  * are contiguous: plane 0 has bytesperline[0] bytes per line and fmt_height
