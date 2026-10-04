@@ -80,6 +80,11 @@ typedef struct V4L2m2mPriv {
     int num_capture_buffers;
 
     char *device;              ///< "device" option: path or name to match
+
+    /* encoders: constant QP (qp < 0: rate control) */
+    int qp;
+    int qp_p_offset;
+    int qp_b_offset;
 } V4L2m2mPriv;
 
 /**
