@@ -38,7 +38,10 @@
 
 #define V4L_M2M_DEFAULT_OPTS \
     { "num_output_buffers", "Number of buffers in the output context",\
-        OFFSET(num_output_buffers), AV_OPT_TYPE_INT, { .i64 = 16 }, 2, INT_MAX, FLAGS }
+        OFFSET(num_output_buffers), AV_OPT_TYPE_INT, { .i64 = 16 }, 2, INT_MAX, FLAGS }, \
+    { "device", "V4L2 device: a path (/dev/video3), or the node name (video3), V4L2 name, "\
+        "driver, card or bus_info of the /dev/video* node to use (default: the first that works)",\
+        OFFSET(device), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, FLAGS }
 
 typedef struct V4L2m2mContext {
     char devname[PATH_MAX];
@@ -75,6 +78,8 @@ typedef struct V4L2m2mPriv {
 
     int num_output_buffers;
     int num_capture_buffers;
+
+    char *device;              ///< "device" option: path or name to match
 } V4L2m2mPriv;
 
 /**
