@@ -33,6 +33,7 @@
 #include "libavutil/refstruct.h"
 #include "v4l2_context.h"
 #include "v4l2_buffers.h"
+#include "v4l2_enc_utils.h"
 #include "v4l2_m2m.h"
 
 #ifndef USEC_PER_SEC
@@ -362,64 +363,44 @@ static int v4l2_buffer_buf_to_swframe(AVFrame *frame, V4L2Buffer *avbuf)
 
 static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
 {
+    const struct v4l2_format *fmt = &out->context->format;
+    const int mplane = V4L2_TYPE_IS_MULTIPLANAR(fmt->type);
+    const int width  = mplane ? fmt->fmt.pix_mp.width  : fmt->fmt.pix.width;
+    const int height = mplane ? fmt->fmt.pix_mp.height : fmt->fmt.pix.height;
+    uint8_t *dst[VIDEO_MAX_PLANES];
+    size_t len[VIDEO_MAX_PLANES], used[VIDEO_MAX_PLANES] = { 0 };
+    int bpl[VIDEO_MAX_PLANES];
     int i, ret;
-    struct v4l2_format fmt = out->context->format;
-    int pixel_format = V4L2_TYPE_IS_MULTIPLANAR(fmt.type) ?
-                       fmt.fmt.pix_mp.pixelformat : fmt.fmt.pix.pixelformat;
-    int height       = V4L2_TYPE_IS_MULTIPLANAR(fmt.type) ?
-                       fmt.fmt.pix_mp.height : fmt.fmt.pix.height;
-    int is_planar_format = 0;
 
-    switch (pixel_format) {
-    case V4L2_PIX_FMT_YUV420M:
-    case V4L2_PIX_FMT_YVU420M:
-#ifdef V4L2_PIX_FMT_YUV422M
-    case V4L2_PIX_FMT_YUV422M:
-#endif
-#ifdef V4L2_PIX_FMT_YVU422M
-    case V4L2_PIX_FMT_YVU422M:
-#endif
-#ifdef V4L2_PIX_FMT_YUV444M
-    case V4L2_PIX_FMT_YUV444M:
-#endif
-#ifdef V4L2_PIX_FMT_YVU444M
-    case V4L2_PIX_FMT_YVU444M:
-#endif
-    case V4L2_PIX_FMT_NV12M:
-    case V4L2_PIX_FMT_NV21M:
-    case V4L2_PIX_FMT_NV12MT_16X16:
-    case V4L2_PIX_FMT_NV12MT:
-    case V4L2_PIX_FMT_NV16M:
-    case V4L2_PIX_FMT_NV61M:
-        is_planar_format = 1;
+    for (i = 0; i < out->num_planes; i++) {
+        dst[i] = out->plane_info[i].mm_addr;
+        len[i] = out->plane_info[i].length;
+        bpl[i] = out->plane_info[i].bytesperline;
     }
 
-    if (!is_planar_format) {
-        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
-        int planes_nb = 0;
-        int offset = 0;
-
-        for (i = 0; i < desc->nb_components; i++)
-            planes_nb = FFMAX(planes_nb, desc->comp[i].plane + 1);
-
-        for (i = 0; i < planes_nb; i++) {
-            int size, h = height;
-            if (i == 1 || i == 2) {
-                h = AV_CEIL_RSHIFT(h, desc->log2_chroma_h);
-            }
-            size = frame->linesize[i] * h;
-            ret = v4l2_bufref_to_buf(out, 0, frame->data[i], size, offset);
-            if (ret)
-                return ret;
-            offset += size;
-        }
-        return 0;
+    /*
+     * The driver's line stride (bytesperline) and height, not the frame's:
+     * drivers round both up, and the chroma plane of a single-planar format
+     * starts at bytesperline * height.
+     */
+    ret = ff_v4l2_enc_copy_frame(frame, out->context->av_pix_fmt, dst, len, bpl,
+                                 out->num_planes, width, height, used);
+    if (ret < 0) {
+        av_log(logger(out), AV_LOG_ERROR, "%s: cannot copy a %s %dx%d frame into a "
+               "%dx%d buffer: %s\n", out->context->name,
+               av_get_pix_fmt_name(frame->format) ?: "unknown",
+               frame->width, frame->height, width, height, av_err2str(ret));
+        return ret;
     }
 
     for (i = 0; i < out->num_planes; i++) {
-        ret = v4l2_bufref_to_buf(out, i, frame->buf[i]->data, frame->buf[i]->size, 0);
-        if (ret)
-            return ret;
+        if (mplane) {
+            out->planes[i].bytesused = used[i];
+            out->planes[i].length    = len[i];
+        } else {
+            out->buf.bytesused = used[0];
+            out->buf.length    = len[0];
+        }
     }
 
     return 0;

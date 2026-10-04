@@ -122,6 +122,11 @@ fate-libavcodec-huffman: libavcodec/tests/mjpegenc_huffman$(EXESUF)
 fate-libavcodec-huffman: CMD = run libavcodec/tests/mjpegenc_huffman$(EXESUF)
 fate-libavcodec-huffman: CMP = null
 
+FATE_LIBAVCODEC-$(CONFIG_V4L2_M2M) += fate-v4l2-enc-utils
+fate-v4l2-enc-utils: libavcodec/tests/v4l2_enc_utils$(EXESUF)
+fate-v4l2-enc-utils: CMD = run libavcodec/tests/v4l2_enc_utils$(EXESUF)
+fate-v4l2-enc-utils: CMP = null
+
 FATE_LIBAVCODEC-yes += fate-libavcodec-htmlsubtitles
 fate-libavcodec-htmlsubtitles: libavcodec/tests/htmlsubtitles$(EXESUF)
 fate-libavcodec-htmlsubtitles: CMD = run libavcodec/tests/htmlsubtitles$(EXESUF)
