@@ -532,6 +532,10 @@ fate-filter-nlmeans-integral: libavfilter/tests/integral$(EXESUF)
 fate-filter-nlmeans-integral: CMD = run libavfilter/tests/integral$(EXESUF)
 fate-filter-nlmeans-integral: CMP = null
 
+FATE_LIBAVFILTER-$(CONFIG_SCALE_V4L2M2M_FILTER) += fate-filter-scale-v4l2m2m-layout
+fate-filter-scale-v4l2m2m-layout: libavfilter/tests/v4l2m2m_layout$(EXESUF)
+fate-filter-scale-v4l2m2m-layout: CMD = run libavfilter/tests/v4l2m2m_layout$(EXESUF)
+
 DRAWVG_SCRIPT_ALL = $(SRC_PATH)/tests/ref/lavf/drawvg.all
 
 FATE_FILTER-$(CONFIG_DRAWVG_FILTER) += fate-filter-drawvg-interpreter

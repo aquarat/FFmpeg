@@ -22290,6 +22290,63 @@ Set value which will be added to filtered result.
 
 This filter supports the all above options as @ref{commands}.
 
+@section scale_v4l2m2m
+
+Scale NV12 video with a V4L2 memory-to-memory device, such as the scaler of
+Apple silicon (the @code{apple-msr} driver).
+
+Frames can be DRM PRIME frames, from a hardware decoder for example, or frames
+in system memory, for both the input and the output. DRM PRIME frames are
+scaled where they are when V4L2 can describe their layout: linear NV12 in one
+buffer. Other linear NV12 frames are copied into a buffer of the device first.
+DRM PRIME output can be mapped to other devices, such as Vulkan with
+@ref{hwmap}.
+
+The filter fails when the graph is set up if there is no such device. If the
+device fails to scale a frame, that frame is dropped; after five in a row the
+filter fails.
+
+The kernel limits the number of output buffers, by default to 32. Holding that
+many DRM PRIME output frames downstream is an error. To map the output to Vulkan,
+supply the Vulkan device (@option{-filter_hw_device}): one cannot be derived from
+these frames.
+
+It accepts the following options:
+
+@table @option
+@item w
+@item h
+Set the output video dimension expression. Default value is the input dimension.
+The expressions are those of the @ref{scale} filter. Odd sizes are rounded down
+to even ones.
+
+@item device
+Set the name that the scaler's driver gives its device, as found in
+@file{/sys/class/video4linux/*/name}, or the path of a device node. Only the
+device of that name is opened. Default value is @code{apple-msr}.
+
+@item import_crop
+Scale a DRM PRIME frame where it is even if the picture does not fill its
+buffer, for example 1080 lines in a buffer of 1088, by asking the driver to crop
+it. Some drivers accept the request and then scale the whole buffer, so this is
+disabled by default and such frames are copied.
+
+@item timeout
+Set how long to wait for a frame in milliseconds. This includes the time other
+users of the device take. Default value is 5000.
+@end table
+
+@subsection Examples
+
+@itemize
+@item
+Decode with the V4L2 Request API, scale without copies and read the small frames
+back:
+@example
+ffmpeg -hwaccel v4l2request -hwaccel_output_format drm_prime -i INPUT -vf scale_v4l2m2m=640:360,hwdownload,format=nv12 OUTPUT
+@end example
+@end itemize
+
 @section scroll
 Scroll input video horizontally and/or vertically by constant speed.
 

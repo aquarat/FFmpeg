@@ -1,0 +1,15 @@
+2304x1296, buffer filled: pitch 2304, 1296 lines
+1080 lines in 1088: pitch 1920, 1088 lines
+718 wide, pitch 768: pitch 768, 576 lines
+buffer shorter than picture: no
+pitch below width: no
+odd number of lines: no
+separate layers: pitch 640, 368 lines
+chroma in another object: no
+tiled: no
+chroma pitch differs: no
+chroma not on a line: no
+luma offset: no
+object too small: no
+P010: no
+empty descriptor: no
