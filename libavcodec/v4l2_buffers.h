@@ -66,6 +66,9 @@ typedef struct V4L2Buffer {
     int flags;
     enum V4L2Buffer_status status;
 
+    /* DMABUF: the frame whose memory the device is using */
+    AVFrame *frame;
+
 } V4L2Buffer;
 
 /**

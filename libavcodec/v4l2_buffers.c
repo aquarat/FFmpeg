@@ -29,6 +29,7 @@
 #include <poll.h>
 #include "libavcodec/avcodec.h"
 #include "libavutil/attributes.h"
+#include "libavutil/hwcontext_drm.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/refstruct.h"
 #include "encode.h"
@@ -407,6 +408,48 @@ static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
     return 0;
 }
 
+static int v4l2_buffer_drmframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
+{
+    const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)frame->data[0];
+    const AVDRMLayerDescriptor *layer = &desc->layers[0];
+    const struct v4l2_format *fmt = &out->context->format;
+    int mp = V4L2_TYPE_IS_MULTIPLANAR(fmt->type);
+    ptrdiff_t pitch = mp ? fmt->fmt.pix_mp.plane_fmt[0].bytesperline : fmt->fmt.pix.bytesperline;
+    int height = mp ? fmt->fmt.pix_mp.height : fmt->fmt.pix.height;
+    int size = mp ? fmt->fmt.pix_mp.plane_fmt[0].sizeimage : fmt->fmt.pix.sizeimage;
+    int ret;
+
+    if (desc->nb_objects != 1 || desc->nb_layers != 1 || out->num_planes != 1 ||
+        desc->objects[0].format_modifier || layer->nb_planes > 2 ||
+        layer->planes[0].offset != 0 || layer->planes[0].pitch != pitch ||
+        (layer->nb_planes == 2 && (layer->planes[1].offset != pitch * height ||
+                                   layer->planes[1].pitch != pitch))) {
+        av_log(logger(out), AV_LOG_ERROR,
+               "The DRM frame's layout (pitch %td, chroma at %td) is not the %s queue's "
+               "(pitch %td, %d lines); use system memory frames instead\n",
+               layer->planes[0].pitch, layer->planes[1].offset,
+               out->context->name, pitch, height);
+        return AVERROR(EINVAL);
+    }
+
+    av_frame_unref(out->frame);
+    ret = av_frame_ref(out->frame, frame);
+    if (ret < 0)
+        return ret;
+
+    if (mp) {
+        out->planes[0].m.fd      = desc->objects[0].fd;
+        out->planes[0].length    = desc->objects[0].size;
+        out->planes[0].bytesused = size;
+    } else {
+        out->buf.m.fd      = desc->objects[0].fd;
+        out->buf.length    = desc->objects[0].size;
+        out->buf.bytesused = size;
+    }
+
+    return 0;
+}
+
 /******************************************************************************
  *
  *              V4L2Buffer interface
@@ -416,6 +459,9 @@ static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
 int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
 {
     v4l2_set_pts(out, frame->pts);
+
+    if (out->context->memory == V4L2_MEMORY_DMABUF)
+        return v4l2_buffer_drmframe_to_buf(frame, out);
 
     return v4l2_buffer_swframe_to_buf(frame, out);
 }
@@ -545,7 +591,7 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
     V4L2Context *ctx = avbuf->context;
     int ret, i;
 
-    avbuf->buf.memory = V4L2_MEMORY_MMAP;
+    avbuf->buf.memory = ctx->memory;
     avbuf->buf.type = ctx->type;
     avbuf->buf.index = index;
 
@@ -567,6 +613,14 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
         }
     } else
         avbuf->num_planes = 1;
+
+    if (ctx->memory == V4L2_MEMORY_DMABUF) {
+        avbuf->frame = av_frame_alloc();
+        if (!avbuf->frame)
+            return AVERROR(ENOMEM);
+        avbuf->status = V4L2BUF_AVAILABLE;
+        return 0;
+    }
 
     for (i = 0; i < avbuf->num_planes; i++) {
 

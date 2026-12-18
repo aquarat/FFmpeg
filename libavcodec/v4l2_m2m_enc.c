@@ -26,11 +26,13 @@
 #include <math.h>
 #include <search.h>
 #include "encode.h"
+#include "hwconfig.h"
 #include "libavcodec/avcodec.h"
 #include "libavcodec/codec_desc.h"
 #include "libavutil/mem.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/time.h"
+#include "libavutil/hwcontext.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/opt.h"
@@ -763,7 +765,7 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
     V4L2Context *capture, *output;
     V4L2m2mContext *s;
     V4L2m2mPriv *priv = avctx->priv_data;
-    enum AVPixelFormat pix_fmt_output;
+    enum AVPixelFormat pix_fmt_output, pix_fmt = avctx->pix_fmt;
     uint32_t v4l2_fmt_output;
     int64_t step = 1;
     int ret;
@@ -781,7 +783,21 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
 
     /* output context */
     output->av_codec_id = AV_CODEC_ID_RAWVIDEO;
-    output->av_pix_fmt = ff_v4l2_enc_request_fmt(avctx->pix_fmt);
+    if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME) {
+        if (!avctx->hw_frames_ctx) {
+            av_log(avctx, AV_LOG_ERROR, "DRM_PRIME input needs a hw_frames_ctx\n");
+            return AVERROR(EINVAL);
+        }
+        if (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) {
+            /* the black frame that yields the headers is not a dma-buf */
+            av_log(avctx, AV_LOG_ERROR, "Global headers (Matroska, MP4) are not supported "
+                   "with DRM_PRIME input; write H.264, HEVC or MPEG-TS, or use system memory\n");
+            return AVERROR(ENOSYS);
+        }
+        pix_fmt = ((AVHWFramesContext *)avctx->hw_frames_ctx->data)->sw_format;
+        output->memory = V4L2_MEMORY_DMABUF;
+    }
+    output->av_pix_fmt = ff_v4l2_enc_request_fmt(pix_fmt);
 
     /* capture context */
     capture->av_codec_id = avctx->codec_id;
@@ -800,17 +816,18 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
         v4l2_fmt_output = output->format.fmt.pix.pixelformat;
 
     pix_fmt_output = ff_v4l2_format_v4l2_to_avfmt(v4l2_fmt_output, AV_CODEC_ID_RAWVIDEO);
-    if (!ff_v4l2_enc_can_convert(avctx->pix_fmt, pix_fmt_output)) {
+    if (output->memory == V4L2_MEMORY_DMABUF ? pix_fmt != pix_fmt_output :
+        !ff_v4l2_enc_can_convert(pix_fmt, pix_fmt_output)) {
         const char *name = av_get_pix_fmt_name(pix_fmt_output);
         av_log(avctx, AV_LOG_ERROR, "Encoder requires %s pixel format (%s given); "
                "convert with -pix_fmt %s or a format filter.\n",
                name ? name : av_fourcc2str(v4l2_fmt_output),
-               av_get_pix_fmt_name(avctx->pix_fmt), name ? name : "...");
+               av_get_pix_fmt_name(pix_fmt), name ? name : "...");
         return AVERROR(EINVAL);
     }
-    if (pix_fmt_output != avctx->pix_fmt)
+    if (pix_fmt_output != pix_fmt)
         av_log(avctx, AV_LOG_VERBOSE, "Converting %s frames to %s while copying them\n",
-               av_get_pix_fmt_name(avctx->pix_fmt), av_get_pix_fmt_name(pix_fmt_output));
+               av_get_pix_fmt_name(pix_fmt), av_get_pix_fmt_name(pix_fmt_output));
     /* the buffers' format; the frames stay avctx->pix_fmt */
     output->av_pix_fmt = pix_fmt_output;
 
@@ -877,6 +894,11 @@ static const FFCodecDefault v4l2_m2m_defaults[] = {
     { NULL },
 };
 
+static const AVCodecHWConfigInternal *const v4l2_m2m_enc_hw_configs[] = {
+    HW_CONFIG_ENCODER_FRAMES(DRM_PRIME, DRM),
+    NULL
+};
+
 #define M2MENC_CLASS(NAME, OPTIONS_NAME) \
     static const AVClass v4l2_m2m_ ## NAME ## _enc_class = { \
         .class_name = #NAME "_v4l2m2m_encoder", \
@@ -903,6 +925,7 @@ static const FFCodecDefault v4l2_m2m_defaults[] = {
         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
                           FF_CODEC_CAP_INIT_CLEANUP, \
         .p.wrapper_name = "v4l2m2m", \
+        .hw_configs     = v4l2_m2m_enc_hw_configs, \
     }
 
 M2MENC(mpeg4,"MPEG4", mpeg4_options, AV_CODEC_ID_MPEG4);

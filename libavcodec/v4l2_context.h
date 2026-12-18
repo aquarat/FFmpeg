@@ -83,6 +83,11 @@ typedef struct V4L2Context {
     int num_buffers;
 
     /**
+     * V4L2_MEMORY_MMAP, or V4L2_MEMORY_DMABUF for DRM_PRIME input.
+     */
+    enum v4l2_memory memory;
+
+    /**
      * Whether the stream has been started (VIDIOC_STREAMON has been sent).
      */
     int streamon;
