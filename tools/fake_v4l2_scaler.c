@@ -423,6 +423,10 @@ static int do_ioctl(struct dev *d, unsigned long req, void *arg)
         v = &q->b[b->index];
         if (v->state != IDLE)
             return -EINVAL;
+        /* the kernel trusts the caller's length for imported buffers */
+        if (b->memory == V4L2_MEMORY_DMABUF &&
+            b->m.planes[0].bytesused > b->m.planes[0].length)
+            return -EINVAL;
         if (b->memory == V4L2_MEMORY_DMABUF) {
             struct stat st;
             if (env("FAKE_SCALER_NO_IMPORT", 0) == 2)

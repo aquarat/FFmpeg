@@ -694,6 +694,8 @@ static int queue_input(AVFilterContext *avctx, const AVFrame *in)
         buf.memory = V4L2_MEMORY_DMABUF;
         buf.index  = slot;
         plane.m.fd = fd;
+        /* The kernel refuses a payload larger than the length given here */
+        plane.length = FFMAX(desc->objects[0].size, plane.bytesused);
 
         /* The kernel maps the buffer for the device here */
         ret = xioctl(s->dev->fd, VIDIOC_QBUF, &buf);
